@@ -21,7 +21,7 @@ router.get('/upcoming', asyncHandler(async (req, res) => {
     limit = 12
   } = req.query;
 
-  let whereConditions = ['cl.start_date > CURRENT_TIMESTAMP'];
+  let whereConditions = ['cl.start_date > CURRENT_TIMESTAMP', 'cl.deleted_at IS NULL', 'cl.is_published = true'];
   let params = [];
   let paramIndex = 1;
 
@@ -148,7 +148,7 @@ const validateClassEnrollment = [
 router.get('/', asyncHandler(async (req, res) => {
 	const { topic, type, instructorId, isPublished, priceMin, priceMax, search, sort = 'start_date', order = 'asc', limit = 20, offset = 0 } = req.query;
 
-	let whereClause = 'WHERE 1=1';
+	let whereClause = 'WHERE cl.deleted_at IS NULL';
 	let params = [];
 	let paramIndex = 1;
 
@@ -208,6 +208,25 @@ router.get('/', asyncHandler(async (req, res) => {
 		[...params, parseInt(limit), parseInt(offset)]
 	);
 
+	const classIds = classes.map(c => c.id);
+	let coursesByClass = {};
+	if (classIds.length > 0) {
+		const relatedCourses = await getRows(
+			`SELECT cc.class_id, c.id, c.title
+			 FROM class_courses cc
+			 JOIN courses c ON cc.course_id = c.id
+			 WHERE cc.class_id = ANY($1::uuid[])
+			   AND c.deleted_at IS NULL
+			 ORDER BY cc.order_index ASC`,
+			[classIds]
+		);
+		coursesByClass = relatedCourses.reduce((acc, row) => {
+			if (!acc[row.class_id]) acc[row.class_id] = [];
+			acc[row.class_id].push({ id: row.id, title: row.title });
+			return acc;
+		}, {});
+	}
+
 	res.json({
 		classes: classes.map(c => ({
 			id: c.id,
@@ -225,6 +244,7 @@ router.get('/', asyncHandler(async (req, res) => {
 			totalSlots: c.total_slots,
 			location: c.location,
 			isPublished: c.is_published,
+			courses: coursesByClass[c.id] || [],
 			createdAt: c.created_at,
 			updatedAt: c.updated_at
 		}))

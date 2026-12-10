@@ -9,13 +9,13 @@ const router = express.Router();
 router.get('/classes-facets', asyncHandler(async (req, res) => {
 	const topics = await getRows(
 		`SELECT topic, COUNT(*)::int as count
-		 FROM classes WHERE is_published = true AND topic IS NOT NULL AND topic <> ''
+		 FROM classes WHERE is_published = true AND deleted_at IS NULL AND topic IS NOT NULL AND topic <> ''
 		 GROUP BY topic ORDER BY count DESC, topic ASC LIMIT 100`
 	);
 
 	const types = await getRows(
 		`SELECT type, COUNT(*)::int as count
-		 FROM classes WHERE is_published = true
+		 FROM classes WHERE is_published = true AND deleted_at IS NULL
 		 GROUP BY type ORDER BY count DESC`
 	);
 
@@ -25,7 +25,7 @@ router.get('/classes-facets', asyncHandler(async (req, res) => {
 			SUM(CASE WHEN price > 0 AND price < 50 THEN 1 ELSE 0 END)::int as under50,
 			SUM(CASE WHEN price >= 50 AND price <= 100 THEN 1 ELSE 0 END)::int as between50And100,
 			SUM(CASE WHEN price > 100 THEN 1 ELSE 0 END)::int as over100
-		 FROM classes WHERE is_published = true`
+		 FROM classes WHERE is_published = true AND deleted_at IS NULL`
 	);
 
 	res.json({
