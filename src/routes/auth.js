@@ -486,7 +486,7 @@ router.post('/logout', (req, res) => {
 // Change password (only for local auth users)
 router.post('/change-password', [
   body('currentPassword').notEmpty().withMessage('Current password is required'),
-  body('newPassword').isLength({ min: 6 }).withMessage('New password must be at least 6 characters long')
+  body('newPassword').isLength({ min: 10 }).withMessage('New password must be at least 10 characters long')
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -502,10 +502,15 @@ router.post('/change-password', [
 
   const decoded = jwt.verify(token, process.env.JWT_SECRET);
   const { currentPassword, newPassword } = req.body;
+  const { validatePasswordStrength } = require('../utils/passwordPolicy');
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.valid) {
+    throw new AppError(strength.message, 400, 'Weak Password');
+  }
 
   // Get user with current password and auth provider
   const user = await getRow(
-    'SELECT id, password_hash, auth_provider FROM users WHERE id = $1',
+    'SELECT id, email, first_name, password_hash, auth_provider FROM users WHERE id = $1',
     [decoded.user_id]
   );
 
@@ -518,6 +523,10 @@ router.post('/change-password', [
     throw new AppError('Password change not available for Google OAuth accounts', 400, 'Invalid Operation');
   }
 
+  if (!user.password_hash) {
+    throw new AppError('No local password is set for this account', 400, 'Invalid Operation');
+  }
+
   // Verify current password
   const isValidPassword = await bcrypt.compare(currentPassword, user.password_hash);
   if (!isValidPassword) {
@@ -528,14 +537,37 @@ router.post('/change-password', [
   const saltRounds = parseInt(process.env.BCRYPT_ROUNDS) || 12;
   const newPasswordHash = await bcrypt.hash(newPassword, saltRounds);
 
-  // Update password
+  // Update password and invalidate existing sessions
   await query(
-    'UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+    `UPDATE users
+     SET password_hash = $1,
+         password_changed_at = CURRENT_TIMESTAMP,
+         password_reset_token = NULL,
+         password_reset_expires = NULL,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $2`,
     [newPasswordHash, user.id]
   );
 
+  try {
+    if (user.email) {
+      await sendEmail({
+        to: user.email,
+        subject: 'Your account password has been changed',
+        template: 'notification',
+        context: {
+          firstName: user.first_name || 'there',
+          message: `Your password was changed on ${new Date().toISOString()}. If this was not you, reset your password immediately and contact support.`
+        }
+      });
+    }
+  } catch (err) {
+    console.error('Failed to send password change notification email:', err.message || err);
+  }
+
   res.json({
-    message: 'Password changed successfully'
+    message: 'Password changed successfully',
+    sessionsInvalidated: true
   });
 }));
 
@@ -747,14 +779,22 @@ router.post('/forgot-password', [
 // Reset password with token
 router.post('/reset-password', [
   body('token').notEmpty().withMessage('Token is required'),
-  body('newPassword').isLength({ min: 6 }).withMessage('New password must be at least 6 characters long')
+  body('newPassword').isLength({ min: 10 }).withMessage('New password must be at least 10 characters long')
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     throw new AppError('Validation failed', 400, 'Validation Error');
   }
   const { token, newPassword } = req.body;
-  const user = await getRow('SELECT id, auth_provider FROM users WHERE password_reset_token = $1 AND password_reset_expires > NOW() AND is_active = true', [token]);
+  const { validatePasswordStrength } = require('../utils/passwordPolicy');
+  const strength = validatePasswordStrength(newPassword);
+  if (!strength.valid) {
+    throw new AppError(strength.message, 400, 'Weak Password');
+  }
+  const user = await getRow(
+    'SELECT id, email, first_name, auth_provider FROM users WHERE password_reset_token = $1 AND password_reset_expires > NOW() AND is_active = true',
+    [token]
+  );
   if (!user) {
     throw new AppError('Invalid or expired reset token', 400, 'Invalid Token');
   }
@@ -763,8 +803,34 @@ router.post('/reset-password', [
   }
   const saltRounds = parseInt(process.env.BCRYPT_ROUNDS) || 12;
   const newHash = await bcrypt.hash(newPassword, saltRounds);
-  await query('UPDATE users SET password_hash = $1, password_reset_token = NULL, password_reset_expires = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [newHash, user.id]);
-  res.json({ message: 'Password has been reset successfully.' });
+  await query(
+    `UPDATE users
+     SET password_hash = $1,
+         password_reset_token = NULL,
+         password_reset_expires = NULL,
+         password_changed_at = CURRENT_TIMESTAMP,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $2`,
+    [newHash, user.id]
+  );
+
+  try {
+    if (user.email) {
+      await sendEmail({
+        to: user.email,
+        subject: 'Your account password has been changed',
+        template: 'notification',
+        context: {
+          firstName: user.first_name || 'there',
+          message: `Your password was reset on ${new Date().toISOString()}. If this was not you, contact support immediately.`
+        }
+      });
+    }
+  } catch (err) {
+    console.error('Failed to send password reset notification email:', err.message || err);
+  }
+
+  res.json({ message: 'Password has been reset successfully.', sessionsInvalidated: true });
 }));
 
 // Send verification email (user-initiated)

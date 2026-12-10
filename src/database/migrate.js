@@ -837,6 +837,7 @@ const createTables = async () => {
     await addCourseFormatAndMiniCourses();
 
     await addNgoInterestSubmissions();
+    await addPasswordSecurity();
 
     // Seed default discussion categories
     await seedDiscussionCategories();
@@ -1096,6 +1097,43 @@ const seedDiscussionCategories = async () => {
   }
 };
 
+const addPasswordSecurity = async () => {
+  try {
+    console.log('🔄 Adding password security fields and admin audit log...');
+    await query(`
+      ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMP;
+    `);
+    await query(`
+      CREATE TABLE IF NOT EXISTS admin_audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        admin_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        action VARCHAR(100) NOT NULL,
+        target_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        ip_address TEXT,
+        user_agent TEXT,
+        metadata JSONB DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+    await query(`
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created
+      ON admin_audit_logs (created_at DESC);
+    `);
+    await query(`
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_action
+      ON admin_audit_logs (action, created_at DESC);
+    `);
+    await query(`
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_target
+      ON admin_audit_logs (target_user_id, created_at DESC);
+    `);
+    console.log('✅ Password security fields and admin audit log added!');
+  } catch (error) {
+    console.error('❌ Failed to add password security fields:', error);
+  }
+};
+
 // Run migration if this file is executed directly
 if (require.main === module) {
   createTables().then(() => {
@@ -1108,4 +1146,4 @@ if (require.main === module) {
 
 }
 
-module.exports = { createTables };
+module.exports = { createTables, addPasswordSecurity };

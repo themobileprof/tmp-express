@@ -17,7 +17,7 @@ const authenticateToken = async (req, res, next) => {
     
     // Get user from database to ensure they still exist and are active
     const user = await getRow(
-      'SELECT id, email, first_name, last_name, role, is_active FROM users WHERE id = $1',
+      'SELECT id, email, first_name, last_name, role, is_active, password_changed_at FROM users WHERE id = $1',
       [decoded.user_id]
     );
 
@@ -26,6 +26,17 @@ const authenticateToken = async (req, res, next) => {
         error: 'Invalid token',
         message: 'User not found or account is inactive'
       });
+    }
+
+    // Invalidate tokens issued before the latest password change
+    if (user.password_changed_at && decoded.iat) {
+      const changedAtSec = Math.floor(new Date(user.password_changed_at).getTime() / 1000);
+      if (decoded.iat < changedAtSec) {
+        return res.status(401).json({
+          error: 'Token invalidated',
+          message: 'Password was changed. Please log in again'
+        });
+      }
     }
 
     req.user = {

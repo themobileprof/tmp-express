@@ -254,72 +254,139 @@ router.delete('/users/:id', asyncHandler(async (req, res) => {
   });
 }));
 
-// Admin: change a user's password
+// Admin: change a user's password (local auth hardening)
 router.put('/users/:id/password', [
-  body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters long')
+  body('password').isLength({ min: 10 }).withMessage('Password must be at least 10 characters long'),
+  body('adminPassword').notEmpty().withMessage('Your admin password is required to confirm this action'),
+  body('force').optional().isBoolean(),
+  body('confirmConvert').optional().isBoolean()
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
     const validationError = new AppError('Validation failed', 400, 'VALIDATION_ERROR');
-    validationError.details = errors.array().reduce((acc, error) => { acc[error.param] = error.msg; return acc; }, {});
+    validationError.details = errors.array().reduce((acc, error) => { acc[error.param || error.path] = error.msg; return acc; }, {});
     throw validationError;
   }
 
   const { id } = req.params;
-  const { password } = req.body;
+  const { password, adminPassword, force = false, confirmConvert = false } = req.body;
+  const { validatePasswordStrength } = require('../utils/passwordPolicy');
+  const strength = validatePasswordStrength(password);
+  if (!strength.valid) {
+    throw new AppError(strength.message, 400, 'Weak Password');
+  }
+
+  // Re-authenticate the acting admin before privileged password changes
+  const bcrypt = require('bcryptjs');
+  const admin = await getRow(
+    'SELECT id, email, password_hash, auth_provider FROM users WHERE id = $1 AND role = $2',
+    [req.user.id, 'admin']
+  );
+  if (!admin || !admin.password_hash) {
+    throw new AppError('Admin password confirmation is required for local admin accounts', 403, 'Admin Reauth Required');
+  }
+  const adminOk = await bcrypt.compare(adminPassword, admin.password_hash);
+  if (!adminOk) {
+    await query(
+      `INSERT INTO admin_audit_logs (admin_id, action, target_user_id, ip_address, user_agent, metadata)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [
+        req.user.id,
+        'user.password_change_denied',
+        id,
+        req.ip || null,
+        req.get('user-agent') || null,
+        JSON.stringify({ reason: 'invalid_admin_password' })
+      ]
+    ).catch(() => {});
+    throw new AppError('Admin password confirmation failed', 403, 'Admin Reauth Failed');
+  }
 
   // Ensure user exists
-  const user = await getRow('SELECT id, auth_provider FROM users WHERE id = $1', [id]);
+  const user = await getRow('SELECT id, email, first_name, auth_provider, role FROM users WHERE id = $1', [id]);
   if (!user) {
     throw new AppError('User not found', 404, 'User Not Found');
   }
 
+  let convertedFromOAuth = false;
+
   // Only allow changing password for local-auth users by default
   if (user.auth_provider && user.auth_provider !== 'local') {
-    // If admin explicitly requests force, convert the account to local by clearing oauth fields.
-    // This is a destructive operation (it removes the OAuth linkage). Require explicit intent.
-    if (!req.body.force) {
-      throw new AppError('Cannot change password for non-local auth users. To override, include { "force": true } in the request body', 400, 'Invalid Operation');
+    // Destructive OAuth conversion requires both force and confirmConvert
+    if (!force || !confirmConvert) {
+      throw new AppError(
+        'Cannot change password for non-local auth users. To convert an OAuth account to local sign-in, send { "force": true, "confirmConvert": true }.',
+        400,
+        'Invalid Operation'
+      );
     }
 
-    // Convert account to local auth: set auth_provider to 'local' and clear OAuth-specific columns
     await query(
       `UPDATE users SET auth_provider = $1, google_id = NULL, google_email = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
       ['local', id]
     );
+    convertedFromOAuth = true;
   }
 
-  // Hash new password
-  const bcrypt = require('bcryptjs');
   const saltRounds = parseInt(process.env.BCRYPT_ROUNDS) || 12;
   const passwordHash = await bcrypt.hash(password, saltRounds);
 
-  // Update password and clear any existing reset tokens
+  // Update password, clear reset tokens, and bump password_changed_at to invalidate existing JWTs
   await query(
-    'UPDATE users SET password_hash = $1, password_reset_token = NULL, password_reset_expires = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+    `UPDATE users
+     SET password_hash = $1,
+         password_reset_token = NULL,
+         password_reset_expires = NULL,
+         password_changed_at = CURRENT_TIMESTAMP,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = $2`,
     [passwordHash, id]
   );
 
-  // Send notification email to the user informing them of the change
+  await query(
+    `INSERT INTO admin_audit_logs (admin_id, action, target_user_id, ip_address, user_agent, metadata)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      req.user.id,
+      'user.password_change',
+      id,
+      req.ip || null,
+      req.get('user-agent') || null,
+      JSON.stringify({
+        convertedFromOAuth,
+        targetEmail: user.email,
+        targetRole: user.role,
+        previousAuthProvider: user.auth_provider || 'local'
+      })
+    ]
+  ).catch((err) => console.error('Failed to write admin audit log:', err.message || err));
+
   try {
-    const userInfo = await getRow('SELECT email, first_name FROM users WHERE id = $1', [id]);
-    if (userInfo && userInfo.email) {
+    if (user.email) {
+      const when = new Date().toISOString();
+      const message = convertedFromOAuth
+        ? `An administrator (${admin.email}) converted your account to local sign-in and set a new password on ${when}. If this was not expected, contact support immediately and use "Forgot password" only after confirming with support.`
+        : `An administrator (${admin.email}) updated your account password on ${when}. If you did not request this, contact support immediately and reset your password after your account is secured.`;
+
       await sendEmail({
-        to: userInfo.email,
+        to: user.email,
         subject: 'Your account password has been changed',
         template: 'notification',
         context: {
-          firstName: userInfo.first_name || 'there',
-          message: req.body.force ? 'An administrator has converted your account to local sign-in and set a new password for you.' : 'An administrator has updated your account password.'
+          firstName: user.first_name || 'there',
+          message
         }
       });
     }
   } catch (err) {
     console.error('Failed to send password change notification email:', err.message || err);
-    // Do not fail the request if email sending fails
   }
 
-  res.json({ message: 'Password updated successfully' });
+  res.json({
+    message: 'Password updated successfully',
+    convertedFromOAuth,
+    sessionsInvalidated: true
+  });
 }));
 
 // ===== COURSE MANAGEMENT =====
