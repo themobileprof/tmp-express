@@ -11,6 +11,23 @@ const { sendEmail } = require('../mailer');
 const { generateCaptcha, validateCaptcha, trackFailedLogin } = require('../middleware/security');
 const { JWT_EXPIRES_IN } = require('../config/jwt');
 
+// Match the address stored at signup. Default normalizeEmail() strips Gmail dots,
+// so first.last@gmail.com would miss the account and no reset email would be sent.
+const ACCOUNT_EMAIL_NORMALIZE = {
+  gmail_remove_dots: false,
+  gmail_convert_googlemaildotcom: false,
+};
+
+const appBaseUrl = () =>
+  String(process.env.FRONTEND_URL || 'https://lms.themobileprof.com').replace(/\/$/, '');
+
+const validationFailure = (req) => {
+  const errors = validationResult(req);
+  if (errors.isEmpty()) return null;
+  const details = errors.array();
+  return new AppError(details[0]?.msg || 'Validation failed', 400, 'Validation Error', details);
+};
+
 const router = express.Router();
 
 // Google OAuth client
@@ -19,7 +36,7 @@ const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 // Validation middleware
 const validateRegistration = [
   // Preserve Gmail dots to avoid unexpected normalization differences for addresses like "user.name@gmail.com"
-  body('email').isEmail().normalizeEmail({ gmail_remove_dots: false, gmail_convert_googlemaildotcom: false }).withMessage('Please provide a valid email'),
+  body('email').isEmail().normalizeEmail(ACCOUNT_EMAIL_NORMALIZE).withMessage('Please provide a valid email'),
   body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters long'),
   body('firstName').trim().isLength({ min: 1 }).withMessage('First name is required'),
   body('lastName').trim().isLength({ min: 1 }).withMessage('Last name is required'),
@@ -28,7 +45,7 @@ const validateRegistration = [
 
 const validateLogin = [
   // Preserve Gmail dots during normalization so we match stored emails that include dots
-  body('email').isEmail().normalizeEmail({ gmail_remove_dots: false, gmail_convert_googlemaildotcom: false }).withMessage('Please provide a valid email'),
+  body('email').isEmail().normalizeEmail(ACCOUNT_EMAIL_NORMALIZE).withMessage('Please provide a valid email'),
   body('password').notEmpty().withMessage('Password is required'),
   body('captchaText').optional().isLength({ min: 1 }).withMessage('CAPTCHA text is required'),
   body('captchaId').optional().isLength({ min: 1 }).withMessage('CAPTCHA ID is required')
@@ -573,7 +590,7 @@ router.post('/change-password', [
 
 // Admin login (separate from regular user login)
 router.post('/admin/login', [
-  body('email').isEmail().normalizeEmail({ gmail_remove_dots: false, gmail_convert_googlemaildotcom: false }).withMessage('Please provide a valid email'),
+  body('email').isEmail().normalizeEmail(ACCOUNT_EMAIL_NORMALIZE).withMessage('Please provide a valid email'),
   body('password').notEmpty().withMessage('Password is required'),
   body('captchaText').optional().isLength({ min: 1 }).withMessage('CAPTCHA text is required'),
   body('captchaId').optional().isLength({ min: 1 }).withMessage('CAPTCHA ID is required')
@@ -749,12 +766,10 @@ router.post('/admin/google', [
 
 // Request password reset
 router.post('/forgot-password', [
-  body('email').isEmail().normalizeEmail().withMessage('Valid email required')
+  body('email').isEmail().normalizeEmail(ACCOUNT_EMAIL_NORMALIZE).withMessage('Valid email required')
 ], asyncHandler(async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    throw new AppError('Validation failed', 400, 'Validation Error');
-  }
+  const invalid = validationFailure(req);
+  if (invalid) throw invalid;
   const { email } = req.body;
   const user = await getRow('SELECT id, email, first_name, auth_provider FROM users WHERE email = $1 AND is_active = true', [email]);
   // Don't reveal whether the email exists or provider type
@@ -762,7 +777,7 @@ router.post('/forgot-password', [
     const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + 1000 * 60 * 60); // 1 hour
     await query('UPDATE users SET password_reset_token = $1, password_reset_expires = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3', [token, expiresAt, user.id]);
-    const resetUrl = `${process.env.FRONTEND_URL || 'https://themobileprof.com'}/reset-password?token=${token}`;
+    const resetUrl = `${appBaseUrl()}/reset-password?token=${token}`;
     await sendEmail({
       to: email,
       subject: 'Reset your password',
@@ -781,10 +796,8 @@ router.post('/reset-password', [
   body('token').notEmpty().withMessage('Token is required'),
   body('newPassword').isLength({ min: 10 }).withMessage('New password must be at least 10 characters long')
 ], asyncHandler(async (req, res) => {
-  const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    throw new AppError('Validation failed', 400, 'Validation Error');
-  }
+  const invalid = validationFailure(req);
+  if (invalid) throw invalid;
   const { token, newPassword } = req.body;
   const { validatePasswordStrength } = require('../utils/passwordPolicy');
   const strength = validatePasswordStrength(newPassword);
@@ -835,7 +848,7 @@ router.post('/reset-password', [
 
 // Send verification email (user-initiated)
 router.post('/resend-verification', [
-  body('email').isEmail().normalizeEmail().withMessage('Valid email required')
+  body('email').isEmail().normalizeEmail(ACCOUNT_EMAIL_NORMALIZE).withMessage('Valid email required')
 ], asyncHandler(async (req, res) => {
   const errors = validationResult(req);
   if (!errors.isEmpty()) {
@@ -849,7 +862,7 @@ router.post('/resend-verification', [
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24); // 24 hours
   await query('UPDATE users SET verification_token = $1, verification_token_expires = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3', [token, expiresAt, user.id]);
-  const verifyUrl = `${process.env.FRONTEND_URL || 'https://themobileprof.com'}/verify-email?token=${token}`;
+  const verifyUrl = `${appBaseUrl()}/verify-email?token=${token}`;
   await sendEmail({
     to: email,
     subject: 'Verify your email address',
@@ -890,7 +903,7 @@ router.post('/admin/users/:id/resend-verification', authenticateToken, asyncHand
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24);
   await query('UPDATE users SET verification_token = $1, verification_token_expires = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3', [token, expiresAt, user.id]);
-  const verifyUrl = `${process.env.FRONTEND_URL || 'https://themobileprof.com'}/verify-email?token=${token}`;
+  const verifyUrl = `${appBaseUrl()}/verify-email?token=${token}`;
   await sendEmail({
     to: user.email,
     subject: 'Verify your email address',
@@ -911,7 +924,7 @@ router.post('/me/resend-verification', authenticateToken, asyncHandler(async (re
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24);
   await query('UPDATE users SET verification_token = $1, verification_token_expires = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $3', [token, expiresAt, user.id]);
-  const verifyUrl = `${process.env.FRONTEND_URL || 'https://themobileprof.com'}/verify-email?token=${token}`;
+  const verifyUrl = `${appBaseUrl()}/verify-email?token=${token}`;
   await sendEmail({
     to: user.email,
     subject: 'Verify your email address',
